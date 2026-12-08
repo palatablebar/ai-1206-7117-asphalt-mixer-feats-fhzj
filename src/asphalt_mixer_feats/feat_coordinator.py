@@ -16,6 +16,7 @@ from .asphalt_stream_guard.service import AsphaltStreamGuardService
 from .asphalt_wal_db import AsphaltWalDb
 from .bitumen_schema_bridge.contracts import CyclicFeatureGraphError
 from .bitumen_schema_bridge.service import BitumenSchemaBridgeService
+from .causal_window_mux.service import CausalWindowMuxService
 from .mixer_batch_packer.service import MixerBatchPackerService
 from .paving_feat_audit.service import PavingFeatAuditService
 from .pyrometer_outage_mux.service import PyrometerOutageMuxService
@@ -35,6 +36,13 @@ class CoordinatorRequestError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         self.code = code
         super().__init__(f"[{code}] {message}")
+
+
+def _require_decision(payload: Mapping[str, Any]) -> str:
+    decision_ts = payload.get("decision_ts")
+    if not decision_ts:
+        raise CoordinatorRequestError("MISSING_DECISION_TS", "decision_ts is required")
+    return decision_ts
 
 
 class AsphaltFeatCoordinator:
@@ -64,6 +72,9 @@ class AsphaltFeatCoordinator:
         self.welford_stat = AggregateWelfordStatService()
         self.schema_bridge = BitumenSchemaBridgeService(active_payload, active_hash)
         self.outage_mux = PyrometerOutageMuxService(active_payload, active_hash, seed_baselines=seed_baselines)
+        self.causal_window_mux = CausalWindowMuxService(
+            active_payload, active_hash, seed_baselines=seed_baselines
+        )
         self.batch_packer = MixerBatchPackerService(
             nominal_current_a=float(active_payload.get("current_bounds_a", {}).get("target", 148.0))
         )
@@ -82,6 +93,8 @@ class AsphaltFeatCoordinator:
             outage_mux=self.outage_mux,
             feat_audit=self.feat_audit,
         )
+        # Causal window mux holds retry tokens bound to config_hash; invalidate on contract change.
+        self.contract_vault.register_listener("causal_window_mux", self.causal_window_mux)
         drift_cfg = active_payload.get("drift_thresholds", {})
         self.drift_probe = AsphaltDriftProbeService(
             psi_warn=float(drift_cfg.get("psi_warn", 0.1)),
@@ -159,6 +172,12 @@ class AsphaltFeatCoordinator:
         processed_frames: list[dict[str, Any]] = []
         sequence_inputs: list[dict[str, Any]] = []
 
+        # Causal windows are updated from every guarded frame *before* any
+        # adjudication, so a frame can only ever observe readings at or before
+        # its own decision point (no look-ahead).
+        for frame in guarded_batch.accepted_frames:
+            self.causal_window_mux.ingest_frame(frame)
+
         for frame in guarded_batch.accepted_frames:
             mux_input = self._normalize_for_outage_mux(frame.sensors, frame.schema_generation)
             outage_res = self.outage_mux.resolve_frame(
@@ -167,6 +186,33 @@ class AsphaltFeatCoordinator:
                 decision_ts=frame.decision_ts,
                 sensors=mux_input,
                 extra_candidates=extra_candidates.get(frame.frame_id) if isinstance(extra_candidates, Mapping) else None,
+            )
+
+            # Causal per-(mixer, silo) window adjudication runs on the same
+            # point-in-time channels and emits verifiable source/retry evidence.
+            # A per-frame candidate list (mirroring outage_candidates) is routed
+            # to the outage channel; a field mapping is passed through unchanged.
+            raw_causal = (
+                payload.get("causal_candidates", {}).get(frame.frame_id)
+                if isinstance(payload.get("causal_candidates"), Mapping)
+                else None
+            )
+            if isinstance(raw_causal, (list, tuple)):
+                # Route explicit cross-silo/nearest candidates to the field they
+                # declare (defaulting to the temperature outage channel).
+                routed: dict[str, list[dict[str, Any]]] = {}
+                for cand in raw_causal:
+                    target_field = str(cand.get("field") or "discharge_temp_c") if isinstance(cand, Mapping) else "discharge_temp_c"
+                    routed.setdefault(target_field, []).append(dict(cand) if isinstance(cand, Mapping) else cand)
+                causal_extra = routed
+            else:
+                causal_extra = raw_causal
+            causal_res = self.causal_window_mux.resolve_frame(
+                mixer_id=frame.mixer_id,
+                silo_id=frame.silo_id,
+                decision_ts=frame.decision_ts,
+                sensors=mux_input,
+                extra_candidates=causal_extra,
             )
 
             bridged = self.schema_bridge.bridge_frame(
@@ -227,6 +273,7 @@ class AsphaltFeatCoordinator:
                     "source_generation": frame.schema_generation,
                     "stripped_future_fields": list(frame.stripped_future_fields),
                     "outage_resolution": outage_res.to_dict(),
+                    "causal_window_resolution": causal_res.to_dict(),
                     "bridged_features": bridged.to_dict(),
                     "welford_gradation": welford_summary,
                     "audit_entry_hash": audit_entry.entry_hash,
@@ -300,6 +347,98 @@ class AsphaltFeatCoordinator:
             extra_candidates=extra if isinstance(extra, Mapping) else None,
         ).to_dict()
 
+    def resolve_causal_window(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Adjudicate a probe outage through the causal per-(mixer, silo) window.
+
+        Two modes are supported:
+
+        * ``frames``/``ingest`` first update the causal sliding windows with the
+          valid guarded readings, then a frame or single channel is adjudicated;
+        * ``retry_token`` replays a previously pinned decision against its frozen
+          snapshot and refuses to switch source after a contract version change.
+        """
+        if not isinstance(payload, Mapping):
+            raise CoordinatorRequestError("INVALID_PAYLOAD", "Payload must be a JSON object")
+
+        if "retry_token" in payload:
+            report = self.causal_window_mux.retry_with_token(payload["retry_token"])
+            return {"mode": "retry", "config_hash": self.causal_window_mux.config_hash, "channel": report.to_dict()}
+
+        ingest_frames = payload.get("frames")
+        if isinstance(ingest_frames, (list, tuple)):
+            guarded = self.stream_guard.guard_stream(ingest_frames, payload.get("decision_ts") or _require_decision(payload))
+            for frame in guarded.accepted_frames:
+                self.causal_window_mux.ingest_frame(frame)
+
+        if "field" in payload:
+            mixer_id = str(payload.get("mixer_id") or "").strip()
+            silo_id = str(payload.get("silo_id") or "").strip()
+            decision_ts = payload.get("decision_ts")
+            if not mixer_id or not silo_id or not decision_ts:
+                raise CoordinatorRequestError(
+                    "MISSING_CAUSAL_FIELDS", "mixer_id, silo_id, and decision_ts are required"
+                )
+            report = self.causal_window_mux.resolve_channel(
+                mixer_id=mixer_id,
+                silo_id=silo_id,
+                field=str(payload["field"]),
+                decision_ts=decision_ts,
+                live_value=payload.get("live_value"),
+                candidates=payload.get("candidates", ()),
+            )
+            token = None
+            if payload.get("issue_token", True):
+                token_obj = self.causal_window_mux.issue_retry_token(
+                    report,
+                    live_value=payload.get("live_value"),
+                    explicit_candidates=payload.get("candidates", ()),
+                )
+                token = token_obj.to_dict()
+            return {
+                "mode": "channel",
+                "config_hash": self.causal_window_mux.config_hash,
+                "channel": report.to_dict(),
+                "retry_token": token,
+            }
+
+        mixer_id = str(payload.get("mixer_id") or "").strip()
+        silo_id = str(payload.get("silo_id") or "").strip()
+        decision_ts = payload.get("decision_ts")
+        sensors = payload.get("sensors")
+        if not mixer_id or not silo_id or not decision_ts or not isinstance(sensors, Mapping):
+            raise CoordinatorRequestError(
+                "MISSING_CAUSAL_FIELDS",
+                "mixer_id, silo_id, decision_ts, and sensors are required (or provide field / retry_token)",
+            )
+        extra = payload.get("extra_candidates")
+        result = self.causal_window_mux.resolve_frame(
+            mixer_id=mixer_id,
+            silo_id=silo_id,
+            decision_ts=decision_ts,
+            sensors=sensors,
+            extra_candidates=extra if isinstance(extra, Mapping) else None,
+        )
+        return {"mode": "frame", **result.to_dict()}
+
+    def ingest_causal_frames(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Update causal sliding windows from guarded frames without adjudicating."""
+        if not isinstance(payload, Mapping):
+            raise CoordinatorRequestError("INVALID_PAYLOAD", "Payload must be a JSON object")
+        frames = payload.get("frames")
+        decision_ts = payload.get("decision_ts")
+        if not isinstance(frames, (list, tuple)) or not frames or not decision_ts:
+            raise CoordinatorRequestError("MISSING_FRAMES", "frames (non-empty) and decision_ts are required")
+        guarded = self.stream_guard.guard_stream(frames, decision_ts)
+        ingested = 0
+        for frame in guarded.accepted_frames:
+            ingested += self.causal_window_mux.ingest_frame(frame)
+        return {
+            "ingested_readings": ingested,
+            "rejected_frame_ids": list(guarded.rejected_frame_ids),
+            "active_windows": list(self.causal_window_mux.active_window_keys()),
+            "config_hash": self.causal_window_mux.config_hash,
+        }
+
     def contract_state(self) -> dict[str, Any]:
         """Return active contract version, config_hash, revisions, and downstream cache epochs."""
         snap = self.contract_vault.current_state().to_dict()
@@ -313,6 +452,14 @@ class AsphaltFeatCoordinator:
                 "config_hash": self.outage_mux.config_hash,
                 "invalidation_count": self.outage_mux.invalidation_count,
                 "cache_size": self.outage_mux.cache_size,
+            },
+            "causal_window_mux": {
+                "config_hash": self.causal_window_mux.config_hash,
+                "invalidation_count": self.causal_window_mux.invalidation_count,
+                "cache_size": self.causal_window_mux.cache_size,
+                "retry_registry_size": self.causal_window_mux.retry_registry_size,
+                "active_window_keys": list(self.causal_window_mux.active_window_keys()),
+                "ingest_count": self.causal_window_mux.ingest_count,
             },
             "paving_feat_audit": {
                 "config_hash": self.feat_audit.config_hash,
@@ -380,6 +527,71 @@ class AsphaltFeatCoordinator:
             "contract": {
                 "active_version": self.contract_vault.current_state().active_version,
                 "config_hash": self.contract_vault.current_state().config_hash,
+            },
+        }
+
+    def run_causal_window_scenario(self, scenario_path: str | Path | None = None) -> dict[str, Any]:
+        """Exercise the probe-outage + silo-switch causal window adjudication end to end."""
+        root = _project_root()
+        path = Path(scenario_path) if scenario_path else root / "sample_data" / "causal_window_silo_switch.json"
+        scenario = _load_json(path)
+        decision_ts = scenario["decision_ts"]
+
+        # Full extraction path: guarded frames update causal windows, then adjudicate.
+        extract_res = self.extract_features(
+            {
+                "decision_ts": decision_ts,
+                "frames": scenario["frames"],
+                "causal_candidates": {
+                    frame["frame_id"]: scenario.get("cross_silo_candidates", [])
+                    for frame in scenario["frames"]
+                },
+            }
+        )
+        outage_frame = next(
+            f for f in extract_res["processed_frames"] if f["frame_id"] == "SWITCH-OUTAGE-004"
+        )
+        healthy_report = outage_frame["causal_window_resolution"]["channel_reports"][scenario["outage_channel"]]
+        retry_token = outage_frame["causal_window_resolution"]["retry_tokens"][scenario["outage_channel"]]
+        retry_report = self.resolve_causal_window({"retry_token": retry_token})["channel"]
+
+        # Under-filled new silo after a switch: window eliminated, conservative baseline used.
+        under = scenario["underfilled_silo"]
+        self.ingest_causal_frames({"decision_ts": decision_ts, "frames": under["frames"]})
+        underfilled = self.resolve_causal_window(
+            {
+                "mixer_id": under["mixer_id"],
+                "silo_id": under["silo_id"],
+                "decision_ts": decision_ts,
+                "sensors": {scenario["outage_channel"]: None},
+                "extra_candidates": {
+                    scenario["outage_channel"]: scenario.get("cross_silo_candidates", [])
+                },
+            }
+        )["channel_reports"][scenario["outage_channel"]]
+
+        return {
+            "mode": "causal_window",
+            "scenario_id": scenario.get("scenario_id"),
+            "config_hash": self.contract_vault.current_state().config_hash,
+            "healthy_window_after_switch": {
+                "winning_source": healthy_report["winning_source"],
+                "resolved_value": healthy_report["resolved_value"],
+                "window_eligible": healthy_report["window_eligible"],
+                "eligible_frame_count": healthy_report["eligible_frame_count"],
+                "rejected_reasons": sorted({r["reason"] for r in healthy_report["rejected"]}),
+            },
+            "retry_replay": {
+                "winning_source": retry_report["winning_source"],
+                "resolved_value": retry_report["resolved_value"],
+                "source_unchanged": retry_report["winning_source"] == healthy_report["winning_source"],
+            },
+            "underfilled_new_silo": {
+                "winning_source": underfilled["winning_source"],
+                "resolved_value": underfilled["resolved_value"],
+                "window_eligible": underfilled["window_eligible"],
+                "eligible_frame_count": underfilled["eligible_frame_count"],
+                "rejected_reasons": sorted({r["reason"] for r in underfilled["rejected"]}),
             },
         }
 

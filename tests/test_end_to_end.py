@@ -111,6 +111,36 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(fallback["channel"]["winning_source"], "plant_global_default")
 
+            # Causal per-(mixer, silo) window route: ingest then adjudicate an outage.
+            causal_scenario = json.loads(
+                (_project_root() / "sample_data" / "causal_window_silo_switch.json").read_text("utf-8")
+            )
+            status, ingested = _req("POST", "/api/asphalt/causal-window/ingest", {
+                "decision_ts": causal_scenario["decision_ts"],
+                "frames": causal_scenario["frames"],
+            })
+            self.assertEqual(status, 200)
+            self.assertGreater(ingested["ingested_readings"], 0)
+
+            status, causal = _req("POST", "/api/asphalt/causal-window", {
+                "mixer_id": "MIXER-A1",
+                "silo_id": "SILO-EAST-03",
+                "field": "discharge_temp_c",
+                "decision_ts": causal_scenario["decision_ts"],
+                "candidates": causal_scenario["cross_silo_candidates"],
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(causal["channel"]["winning_source"], "causal_nearest_valid")
+            self.assertTrue(
+                any(r["reason"] == "CROSS_SILO_READING_REJECTED"
+                    for r in causal["channel"]["rejected"])
+            )
+            # Retry token replays the same source; contract change later invalidates it.
+            retry_token = causal["retry_token"]
+            status, retried = _req("POST", "/api/asphalt/causal-window", {"retry_token": retry_token})
+            self.assertEqual(status, 200)
+            self.assertEqual(retried["channel"]["winning_source"], "causal_nearest_valid")
+
             status, pub = _req("POST", "/api/contract/publish", {
                 "expected_version": 1,
                 "contract_patch": {"outage_policy": {"plant_defaults": {"discharge_temp_c": 168.0}}},

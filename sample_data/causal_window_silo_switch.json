@@ -1,0 +1,99 @@
+{
+  "scenario_id": "probe-outage-silo-switch",
+  "decision_ts": "2026-12-06T08:15:00Z",
+  "description": "红外探头突断且断前料仓刚从 SILO-NORTH-01 切换至 SILO-EAST-03；旧仓读数不得带入新料，新仓三帧以上近窗可采信以保留升温，新仓不足三帧或超龄则淘汰窗口走保守基线。",
+  "frames": [
+    {
+      "frame_id": "SWITCH-WARM-001",
+      "mixer_id": "MIXER-A1",
+      "silo_id": "SILO-EAST-03",
+      "event_ts": "2026-12-06T08:13:00Z",
+      "schema_generation": "v3",
+      "sensors": {
+        "fines_0075_pct": 6.0,
+        "mid_236_pct": 32.0,
+        "coarse_475_pct": 53.5,
+        "bitumen_ratio": 0.0482,
+        "discharge_temp_c": 166.2,
+        "mixer_current_a": 150.0
+      }
+    },
+    {
+      "frame_id": "SWITCH-WARM-002",
+      "mixer_id": "MIXER-A1",
+      "silo_id": "SILO-EAST-03",
+      "event_ts": "2026-12-06T08:13:30Z",
+      "schema_generation": "v3",
+      "sensors": {
+        "fines_0075_pct": 6.1,
+        "mid_236_pct": 32.2,
+        "coarse_475_pct": 53.3,
+        "bitumen_ratio": 0.0483,
+        "discharge_temp_c": 167.4,
+        "mixer_current_a": 150.6
+      }
+    },
+    {
+      "frame_id": "SWITCH-WARM-003",
+      "mixer_id": "MIXER-A1",
+      "silo_id": "SILO-EAST-03",
+      "event_ts": "2026-12-06T08:14:00Z",
+      "schema_generation": "v3",
+      "sensors": {
+        "fines_0075_pct": 6.05,
+        "mid_236_pct": 32.1,
+        "coarse_475_pct": 53.4,
+        "bitumen_ratio": 0.0481,
+        "discharge_temp_c": 168.6,
+        "mixer_current_a": 151.1
+      }
+    },
+    {
+      "frame_id": "SWITCH-OUTAGE-004",
+      "mixer_id": "MIXER-A1",
+      "silo_id": "SILO-EAST-03",
+      "event_ts": "2026-12-06T08:14:30Z",
+      "schema_generation": "v3",
+      "sensors": {
+        "fines_0075_pct": 6.1,
+        "mid_236_pct": 32.3,
+        "coarse_475_pct": 53.2,
+        "bitumen_ratio": 0.0482,
+        "discharge_temp_c": null,
+        "mixer_current_a": 151.4
+      }
+    }
+  ],
+  "outage_channel": "discharge_temp_c",
+  "cross_silo_candidates": [
+    {
+      "source": "causal_nearest_valid",
+      "value": 152.0,
+      "ts": "2026-12-06T08:14:20Z",
+      "silo_id": "SILO-NORTH-01",
+      "frame_id": "OLD-SILO-READING"
+    }
+  ],
+  "underfilled_silo": {
+    "mixer_id": "MIXER-A1",
+    "silo_id": "SILO-JUST-EMPTY",
+    "frames": [
+      {
+        "frame_id": "UNDERFILL-001",
+        "mixer_id": "MIXER-A1",
+        "silo_id": "SILO-JUST-EMPTY",
+        "event_ts": "2026-12-06T08:14:10Z",
+        "schema_generation": "v3",
+        "sensors": {"discharge_temp_c": 170.1}
+      },
+      {
+        "frame_id": "UNDERFILL-002",
+        "mixer_id": "MIXER-A1",
+        "silo_id": "SILO-JUST-EMPTY",
+        "event_ts": "2026-12-06T08:14:40Z",
+        "schema_generation": "v3",
+        "sensors": {"discharge_temp_c": 170.8}
+      }
+    ]
+  }
+}

@@ -28,6 +28,11 @@
   "outage_policy": {
     "max_neighbor_lag_s": 45,
     "baseline_window_size": 10,
+    "causal_window": {
+      "min_window_frames": 3,
+      "max_reading_age_s": 120,
+      "max_window_size": 20
+    },
     "source_priority": {
       "live_sensor": 0,
       "nearest_valid": 1,

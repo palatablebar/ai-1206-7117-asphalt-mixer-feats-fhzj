@@ -10,6 +10,7 @@
 - **多代特征契约桥接与 DAG 校验（`bitumen_schema_bridge`）**：将 `v1` 离散分箱与 `v2` 别名字段桥接至 `v3` 连续特征，采用三色 DFS 与拓扑排序拒绝循环依赖，并绑定 `config_hash` 缓存。
 - **Welford 在线级配统计（`aggregate_welford_stat`）**：单趟在线归约与 Chan 并行归并，防止 `1e5` 大常数偏移下的方差灾难性抵消与全常数特征除零。
 - **三级红外断流兜底（`pyrometer_outage_mux`）**：红外测温仪或称重传感器断流时，按显式来源优先级仲裁（`live_sensor` → `nearest_valid` → `unit_sliding_baseline` → `plant_global_default`），结果与候选传入顺序无关。
+- **因果料仓滑窗兜底与选源（`causal_window_mux`）**：按 `(机台, 料仓, 通道)` 维护因果滑窗，只纳入决策时点前且未超龄读数；新鲜帧不足三帧即淘汰窗口、禁止兜底；探头突断且断前刚切仓时结构性拒绝跨仓读数，新仓窗口合格则采信同仓最新读数保留升温，否则降级保守基线。重试冻结滑窗快照与选源（SHA-256 摘要），契约换版即失效。
 - **批不变性序列打包（`mixer_batch_packer`）**：对 `batch=1` 与混长短/填充序列实行逐样本掩码隔离计算，保证单条与拼批输出向量误差 `< 1e-6`。
 - **乐观锁契约发布与缓存失效（`asphalt_contract_vault`）**：基于 SQLite WAL `BEGIN IMMEDIATE` 校验 `expected_version == active_version` 发布与回滚契约，同步刷新 `config_hash` 并失效三个下游模块缓存。
 - **SHA-256 哈希链审计与原子导出（`paving_feat_audit`）**：维护防篡改审计链并支持 `fsync + os.replace` 原子 JSON 导出（含不可写路径降级回退）。
@@ -28,6 +29,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 ```bash
 PYTHONPATH=src python3 -m asphalt_mixer_feats.cli demo
 PYTHONPATH=src python3 -m asphalt_mixer_feats.cli degraded
+PYTHONPATH=src python3 -m asphalt_mixer_feats.cli causal
 PYTHONPATH=src python3 -m asphalt_mixer_feats.cli extract --input sample_data/asphalt_sensor_stream.json
 PYTHONPATH=src python3 -m asphalt_mixer_feats.cli contract --action state
 PYTHONPATH=src python3 -m asphalt_mixer_feats.cli probe --input sample_data/asphalt_drift_eval.json
@@ -50,6 +52,8 @@ curl -s http://127.0.0.1:19617/routes
 | `POST` | `/api/asphalt/extract` | 执行因果截断、断流兜底、跨代桥接、Welford 与拼批打包 |
 | `POST` | `/api/asphalt/bridge` | 执行多代 Schema 桥接与 DAG 无环校验 |
 | `POST` | `/api/asphalt/fallback` | 执行三级红外测温/称重断流优先级仲裁 |
+| `POST` | `/api/asphalt/causal-window` | 因果料仓滑窗断流选源裁定与冻结快照重试 |
+| `POST` | `/api/asphalt/causal-window/ingest` | 用经因果截断的有效帧更新料仓滑窗 |
 | `GET` | `/api/contract/state` | 查询当前契约版本、历史修订与下游缓存纪元 |
 | `POST` | `/api/contract/publish` | 乐观锁发布新特征契约并广播失效下游缓存 |
 | `POST` | `/api/contract/rollback` | 乐观锁回滚至历史契约版本并广播失效下游缓存 |

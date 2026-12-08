@@ -29,6 +29,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("demo", help="Run end-to-end extraction, drift probe, and audit export on sample data")
     sub.add_parser("degraded", help="Run leakage, outage, cyclic DAG, stale lock, and empty-positive probes")
 
+    causal_p = sub.add_parser("causal", help="Run causal per-(mixer, silo) sliding-window outage adjudication")
+    causal_p.add_argument("--input", help="Path to causal window scenario JSON (defaults to sample_data)")
+
     extract_p = sub.add_parser("extract", help="Extract features from a JSON sensor stream file")
     extract_p.add_argument("--input", required=True, help="Path to telemetry stream JSON")
     extract_p.add_argument("--decision-ts", help="Override decision_ts cutoff")
@@ -60,6 +63,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = coord.run_demo()
     elif args.command == "degraded":
         result = coord.run_degraded_scenarios()
+    elif args.command == "causal":
+        result = coord.run_causal_window_scenario(args.input)
     elif args.command == "extract":
         payload = _read_json_file(args.input)
         if args.decision_ts:

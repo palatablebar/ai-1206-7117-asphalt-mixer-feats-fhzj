@@ -15,6 +15,7 @@ from .asphalt_drift_probe.contracts import DriftProbeError
 from .asphalt_stream_guard.contracts import AsphaltStreamError
 from .asphalt_wal_db import WalDatabaseError
 from .bitumen_schema_bridge.contracts import SchemaBridgeError
+from .causal_window_mux.contracts import CausalWindowError
 from .feat_coordinator import AsphaltFeatCoordinator, CoordinatorRequestError, build_default_coordinator
 from .mixer_batch_packer.contracts import BatchPackError
 from .paving_feat_audit.contracts import AuditChainError
@@ -23,9 +24,11 @@ from .pyrometer_outage_mux.contracts import OutageMuxError
 ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and active contract hash probe"},
     {"method": "GET", "path": "/routes", "summary": "List registered HTTP API routes"},
-    {"method": "POST", "path": "/api/asphalt/extract", "summary": "Causal guard, outage mux, DAG bridge, Welford, and batch pack"},
+    {"method": "POST", "path": "/api/asphalt/extract", "summary": "Causal guard, outage mux, causal window mux, DAG bridge, Welford, and batch pack"},
     {"method": "POST", "path": "/api/asphalt/bridge", "summary": "Bridge v1/v2/v3 schemas and validate DAG acyclicity"},
     {"method": "POST", "path": "/api/asphalt/fallback", "summary": "Three-tier pyrometer/sensor outage priority mux"},
+    {"method": "POST", "path": "/api/asphalt/causal-window", "summary": "Causal per-(mixer, silo) sliding-window outage adjudication and frozen-snapshot retry"},
+    {"method": "POST", "path": "/api/asphalt/causal-window/ingest", "summary": "Update causal sliding windows from guarded frames"},
     {"method": "GET", "path": "/api/contract/state", "summary": "Inspect active contract version, revisions, and cache epochs"},
     {"method": "POST", "path": "/api/contract/publish", "summary": "Optimistic-lock publish new contract version"},
     {"method": "POST", "path": "/api/contract/rollback", "summary": "Optimistic-lock rollback contract to target version"},
@@ -38,6 +41,7 @@ DOMAIN_ERRORS = (
     SchemaBridgeError,
     WelfordChannelError,
     OutageMuxError,
+    CausalWindowError,
     BatchPackError,
     ContractVaultError,
     AuditChainError,
@@ -125,6 +129,12 @@ def make_handler(coordinator: AsphaltFeatCoordinator) -> type[BaseHTTPRequestHan
                 elif path == "/api/asphalt/fallback":
                     body = self._read_json_body()
                     self._send_json(200, coordinator.resolve_outage(body))
+                elif path == "/api/asphalt/causal-window":
+                    body = self._read_json_body()
+                    self._send_json(200, coordinator.resolve_causal_window(body))
+                elif path == "/api/asphalt/causal-window/ingest":
+                    body = self._read_json_body()
+                    self._send_json(200, coordinator.ingest_causal_frames(body))
                 elif path == "/api/contract/publish":
                     body = self._read_json_body()
                     self._send_json(200, coordinator.publish_contract(body))

@@ -34,6 +34,18 @@ $$n = n_A + n_B, \quad \Delta = \mu_B - \mu_A, \quad \mu = \mu_A + \Delta \frac{
 来源优先级固定为：`live_sensor (0) < nearest_valid (1) < unit_sliding_baseline (2) < plant_global_default (3)`。
 其中 `nearest_valid` 须同时满足 $0 \le t_{\text{dec}} - t_{\text{cand}} \le L_{\max}$（默认 $45\text{ s}$），超时或超前候选均被拒绝；所有合法候选按 `(priority, lag_s, source, value)` 字典序择小胜出，保证结果与候选输入顺序无关。
 
+### 2.3b 因果料仓滑窗兜底与选源（探头突断 + 料仓切换）
+
+对机台 $u$、料仓 $s$、通道 $f$ 各自维护一条有界滑窗 $W_{u,s,f}$，仅在有效帧到达时追加读数。决策时点 $t_{\text{dec}}$ 的采信规则：
+
+1. **因果截断**：仅当 $t_{\text{evt}} \le t_{\text{dec}}$ 的读数可进入候选，$t_{\text{evt}} > t_{\text{dec}}$ 的读数记 `FUTURE_READING_REJECTED`，杜绝未来泄漏；
+2. **超龄淘汰**：因果读数中满足 $t_{\text{dec}} - t_{\text{evt}} > A_{\max}$（`max_reading_age_s`，默认 $120\text{ s}$）者记 `READING_OVER_AGE_REJECTED` 并剔除；
+3. **三帧门槛**：剩余新鲜读数数量 $n_{\text{fresh}} < N_{\min}$（`min_window_frames`，默认 $3$）时，整条窗口记 `WINDOW_INELIGIBLE_NO_FALLBACK` 并淘汰，**禁止用不足三帧或超龄窗口兜底，也不得伪造窗口值**；
+4. **料仓隔离**：滑窗按 `(mixer_id, silo_id)` 物理分区，任何显式候选若 `silo_id` 与决策料仓不一致，一律记 `CROSS_SILO_READING_REJECTED`。断流前刚切换料仓时，旧仓读数因此在结构上无法进入新料，系统不会把上一仓带进来；
+5. **选源裁定**：窗口合格时优先 `causal_nearest_valid`（最新同仓读数，保留真实升温趋势），其次 `causal_window_baseline`（新鲜读数均值）；窗口淘汰时降级 `unit_sliding_baseline` → `plant_global_default`，保证链路可终止。全序键仍为 `(priority, lag_s, source, value)`，与候选顺序、入库顺序均无关。
+
+**重试快照与契约失效**：首次裁定为每个断流通道签发 `RetryToken`，冻结当时的因果读数集合（`window_digest`）、请求输入（`request_digest`）、胜出源与数值。重试必须在冻结快照上重放：契约换版导致 `config_hash` 不一致记 `RETRY_CONTRACT_VERSION_CHANGED`，快照被篡改记 `RETRY_SNAPSHOT_TAMPERED`，重放选源或数值变化记 `RETRY_SOURCE_SWITCHED`，一律拒绝，**重试不得改换滑窗快照与选源**。契约发布/回滚广播失效时清空决策缓存与全部重试令牌。
+
 ### 2.4 拼批掩码隔离与批不变性
 
 对批内第 $b$ 条样本序列 $\{(x_{b,t}, m_{b,t})\}_{t=1}^{T}$，所有统计量仅对 $m_{b,t} = \text{True}$ 的步长集合 $V_b$ 独立归约，填充槽位 $m_{b,t} = \text{False}$ 即使填充极端值也不参与任何加权或最大/方差计算，满足：
